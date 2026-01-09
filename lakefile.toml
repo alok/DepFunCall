@@ -1,0 +1,10 @@
+name = "DepFunCall"
+version = "0.1.0"
+defaultTargets = ["depfuncall"]
+
+[[lean_lib]]
+name = "DepFunCall"
+
+[[lean_exe]]
+name = "depfuncall"
+root = "Main"
