@@ -1,5 +1,6 @@
 import Lean.Data.Json
 import Std.Data.TreeMap
+import Std.Data.HashMap
 
 open Lean
 
@@ -55,6 +56,21 @@ instance [Schema α] [Schema β] : Schema (α × β) :=
 instance {cmp} [Schema α] : Schema (Std.TreeMap String α cmp) :=
   ⟨json% { type: "object", additionalProperties: $(schemaOf α) }⟩
 
+instance [Schema α] : Schema (Std.HashMap String α) :=
+  ⟨json% { type: "object", additionalProperties: $(schemaOf α) }⟩
+
+instance [ToJson α] : ToJson (Std.HashMap String α) where
+  toJson m :=
+    let fields := m.toList.map (fun (k, v) => (k, Lean.toJson v))
+    Json.mkObj fields
+
+instance [FromJson α] : FromJson (Std.HashMap String α) where
+  fromJson? j := do
+    let obj ← j.getObj?
+    obj.foldlM (init := ({} : Std.HashMap String α)) fun m k v => do
+      let val ← Lean.fromJson? (α := α) v
+      return m.insert k val
+
 structure Param where
   name : String
   ty : Type
@@ -84,7 +100,84 @@ namespace Param
         | some x => some (name, Lean.toJson x)
       decodeField := fun j => Lean.fromJson? (α := Option α) j }
 
+  private def schemaWithDefault (schema defaultVal : Json) : Json :=
+    match schema with
+    | Json.obj _ => Json.setObjVal! schema "default" defaultVal
+    | _ => schema
+
+  /-- Optional field with a default; missing/null decodes to the default value. -/
+  def optDefault (name : String) (α : Type) (default : α)
+      [Schema α] [ToJson α] [FromJson α] : Param :=
+    { name := name
+      ty := α
+      required := false
+      schema := schemaWithDefault (schemaOf α) (Lean.toJson default)
+      encodeField := fun v => some (name, Lean.toJson v)
+      decodeField := fun j =>
+        if j.isNull then
+          return default
+        else
+          Lean.fromJson? (α := α) j }
+
+  /-- Optional field with a default; encode omits values equal to the default. -/
+  def optDefaultOmit (name : String) (α : Type) (default : α)
+      [Schema α] [ToJson α] [FromJson α] [BEq α] : Param :=
+    { name := name
+      ty := α
+      required := false
+      schema := schemaWithDefault (schemaOf α) (Lean.toJson default)
+      encodeField := fun v =>
+        if v == default then
+          none
+        else
+          some (name, Lean.toJson v)
+      decodeField := fun j =>
+        if j.isNull then
+          return default
+        else
+          Lean.fromJson? (α := α) j }
+
 end Param
+
+declare_syntax_cat paramKey
+syntax ident : paramKey
+syntax str : paramKey
+
+declare_syntax_cat paramSpec
+syntax paramKey ":" term : paramSpec
+syntax paramKey "?:" term : paramSpec
+
+syntax "params% " "{" paramSpec,* "}" : term
+syntax "schema% " "{" paramSpec,* "}" : term
+
+private def keyString : TSyntax `paramKey → MacroM String
+  | `(paramKey| $k:ident) => pure k.getId.toString
+  | `(paramKey| $k:str) => pure k.getString
+  | _ => Macro.throwUnsupported
+
+macro_rules
+  | `(params% { $[$ps:paramSpec],* }) => do
+      let items ← ps.mapM fun p => do
+        match p with
+        | `(paramSpec| $k:paramKey : $t) => do
+            let keyStr ← keyString k
+            let isOpt := keyStr.endsWith "?"
+            let nameStr := if isOpt then keyStr.dropRight 1 else keyStr
+            let keyTerm := quote nameStr
+            if isOpt then
+              `(Param.opt $keyTerm $t)
+            else
+              `(Param.req $keyTerm $t)
+        | `(paramSpec| $k:paramKey ?: $t) => do
+            let keyStr ← keyString k
+            let nameStr := if keyStr.endsWith "?" then keyStr.dropRight 1 else keyStr
+            let keyTerm := quote nameStr
+            `(Param.opt $keyTerm $t)
+        | _ => Macro.throwUnsupported
+      `([$[$items],*])
+
+macro_rules
+  | `(schema% { $[$ps:paramSpec],* }) => `(paramsSchema (params% { $[$ps],* }))
 
 abbrev ArgsOf (ps : List Param) : Type :=
   match ps with
@@ -177,5 +270,46 @@ def toolCall (spec : ToolSpec ps) (args : ArgsOf ps) : Json :=
     name: $(spec.name),
     "arguments": $(encodeArgs ps args)
   }
+
+structure Tool where
+  params : List Param
+  spec : ToolSpec params
+  handle : ArgsOf params → IO Json
+
+structure ToolDef where
+  params : List Param
+  spec : ToolSpec params
+
+def Tool.ofDef (d : ToolDef) (handle : ArgsOf d.params → IO Json) : Tool :=
+  { params := d.params, spec := d.spec, handle := handle }
+
+def toolsSchema (tools : List Tool) : Json :=
+  Json.arr (tools.toArray.map fun t => toolSchema t.spec)
+
+def toolsSchemaDef (tools : List ToolDef) : Json :=
+  Json.arr (tools.toArray.map fun t => toolSchema t.spec)
+
+def Tool.call (t : Tool) (args : Json) : Except String (IO Json) := do
+  let decoded ← decodeArgs t.params args
+  return t.handle decoded
+
+def dispatch (tools : List Tool) (name : String) (args : Json) : Except String (IO Json) := do
+  let some tool := tools.find? (fun t => t.spec.name == name)
+    | throw s!"unknown tool: {name}"
+  tool.call args
+
+syntax "tool% " ident (":" str)? "{" paramSpec,* "}" : term
+
+macro_rules
+  | `(tool% $name:ident { $[$ps:paramSpec],* }) => do
+      let nameStr := quote name.getId.toString
+      `(by
+        let ps := params% { $[$ps],* }
+        exact { params := ps, spec := { name := $nameStr } })
+  | `(tool% $name:ident : $desc:str { $[$ps:paramSpec],* }) => do
+      let nameStr := quote name.getId.toString
+      `(by
+        let ps := params% { $[$ps],* }
+        exact { params := ps, spec := { name := $nameStr, description := $desc } })
 
 end DepFunCall
