@@ -249,67 +249,80 @@ def encodeObject (ps : List Param) (args : ArgsOf ps) : Json :=
 def decodeObject (ps : List Param) (j : Json) : Except String (ArgsOf ps) :=
   decodeArgs ps j
 
-structure ToolSpec (ps : List Param) where
+structure ToolDef where
   name : String
   description : String := ""
+  params : List Param
 
 /-- OpenAI `tools` entry for a function. -/
-def toolSchema (spec : ToolSpec ps) : Json :=
+def toolSchema (defn : ToolDef) : Json :=
   json% {
     type: "function",
     "function": {
-      name: $(spec.name),
-      description: $(spec.description),
-      parameters: $(paramsSchema ps)
+      name: $(defn.name),
+      description: $(defn.description),
+      parameters: $(paramsSchema defn.params)
     }
   }
 
 /-- OpenAI-style tool call payload (name + arguments object). -/
-def toolCall (spec : ToolSpec ps) (args : ArgsOf ps) : Json :=
+def toolCall (defn : ToolDef) (args : ArgsOf defn.params) : Json :=
   json% {
-    name: $(spec.name),
-    "arguments": $(encodeArgs ps args)
+    name: $(defn.name),
+    "arguments": $(encodeArgs defn.params args)
   }
 
 structure Tool where
-  params : List Param
-  spec : ToolSpec params
-  handle : ArgsOf params → IO Json
-
-structure ToolDef where
-  params : List Param
-  spec : ToolSpec params
+  defn : ToolDef
+  handle : ArgsOf defn.params → IO Json
 
 def Tool.ofDef (d : ToolDef) (handle : ArgsOf d.params → IO Json) : Tool :=
-  { params := d.params, spec := d.spec, handle := handle }
+  { defn := d, handle := handle }
 
-def toolsSchema (tools : List Tool) : Json :=
-  Json.arr (tools.toArray.map fun t => toolSchema t.spec)
+def Tool.schema (t : Tool) : Json :=
+  toolSchema t.defn
 
-def toolsSchemaDef (tools : List ToolDef) : Json :=
-  Json.arr (tools.toArray.map fun t => toolSchema t.spec)
+def Tool.callJson (t : Tool) (args : ArgsOf t.defn.params) : Json :=
+  toolCall t.defn args
+
+def toolsSchema (tools : List ToolDef) : Json :=
+  Json.arr (tools.toArray.map toolSchema)
+
+def toolsSchemaRun (tools : List Tool) : Json :=
+  toolsSchema (tools.map (·.defn))
 
 def Tool.call (t : Tool) (args : Json) : Except String (IO Json) := do
-  let decoded ← decodeArgs t.params args
+  let decoded ← decodeArgs t.defn.params args
   return t.handle decoded
 
 def dispatch (tools : List Tool) (name : String) (args : Json) : Except String (IO Json) := do
-  let some tool := tools.find? (fun t => t.spec.name == name)
+  let some tool := tools.find? (fun t => t.defn.name == name)
     | throw s!"unknown tool: {name}"
   tool.call args
 
-syntax "tool% " ident (":" str)? "{" paramSpec,* "}" : term
+syntax "tool% " ident (str)? "{" paramSpec,* "}" : term
+syntax "tool! " ident (str)? "{" paramSpec,* "}" "=>" term : term
 
 macro_rules
   | `(tool% $name:ident { $[$ps:paramSpec],* }) => do
       let nameStr := quote name.getId.toString
       `(by
         let ps := params% { $[$ps],* }
-        exact { params := ps, spec := { name := $nameStr } })
-  | `(tool% $name:ident : $desc:str { $[$ps:paramSpec],* }) => do
+        exact { name := $nameStr, params := ps })
+  | `(tool% $name:ident $desc:str { $[$ps:paramSpec],* }) => do
       let nameStr := quote name.getId.toString
       `(by
         let ps := params% { $[$ps],* }
-        exact { params := ps, spec := { name := $nameStr, description := $desc } })
+        exact { name := $nameStr, description := $desc, params := ps })
+  | `(tool! $name:ident { $[$ps:paramSpec],* } => $handler) => do
+      `(by
+        let defn := (tool% $name { $[$ps],* })
+        have h : ArgsOf defn.params → IO Json := $handler
+        exact { defn := defn, handle := h })
+  | `(tool! $name:ident $desc:str { $[$ps:paramSpec],* } => $handler) => do
+      `(by
+        let defn := (tool% $name $desc { $[$ps],* })
+        have h : ArgsOf defn.params → IO Json := $handler
+        exact { defn := defn, handle := h })
 
 end DepFunCall
